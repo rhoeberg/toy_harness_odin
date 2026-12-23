@@ -1,5 +1,6 @@
 package main
 
+import "core:encoding/json"
 import "base:runtime"
 import "core:net"
 import "core:strings"
@@ -10,7 +11,9 @@ Message :: struct {
 }
 
 
-IP_4 :: "127.0.0.1:11434"
+IP :: "127.0.0.1"
+PORT :: "11434"
+ADDRESS :: IP + ":" + PORT
 
 Harness_Error :: enum {
 	None,
@@ -22,6 +25,7 @@ Error :: union #shared_nil {
 	net.TCP_Recv_Error,
 	Harness_Error,
 	runtime.Allocator_Error,
+	json.Marshal_Error,
 }
 
 Role :: enum {
@@ -29,24 +33,28 @@ Role :: enum {
 	Assistent,
 }
 
-ROLE_STRING :: [Role]string {
+role_string := [Role]string {
 		.User = "user",
 		.Assistent = "assistant",
 }
 
-Ollama_Message :: struct {
+Harness_Message :: struct {
 	role: Role,
 	content: string,
 }
 
-Ollama_Request :: struct {
+Harness_Conversation :: struct {
 	model: string,
 	stream: bool,
 	think: bool,
-	messages: [dynamic]Ollama_Message,
+	messages: [dynamic]Harness_Message,
 }
 
-get_body :: proc(request: Ollama_Request) -> string {
+// Harness_State :: struct {
+	// stream: bool,
+// }
+
+ollama_build_http_body :: proc(request: Harness_Conversation) -> (body: string, err: Error) {
 	// write body
 	sb_body := strings.builder_make()
 	strings.write_string(&sb_body, "{\"model\":\"")
@@ -57,15 +65,16 @@ get_body :: proc(request: Ollama_Request) -> string {
 	strings.write_string(&sb_body, ", \"think\":")
 	strings.write_string(&sb_body, request.think ? "true" : "false")
 
+
 	strings.write_string(&sb_body, ", \"messages\":[")
 	for msg, i in request.messages {
 		strings.write_string(&sb_body, "{")
 		strings.write_string(&sb_body, "\"role\":\"")
 		strings.write_string(&sb_body, role_string[msg.role])
 		strings.write_string(&sb_body, "\"")
-		strings.write_string(&sb_body, ",\"content\":\"")
-		strings.write_string(&sb_body, msg.content)
-		strings.write_string(&sb_body, "\"")
+		strings.write_string(&sb_body, ",\"content\":")
+		content := json.marshal(msg.content) or_return
+		strings.write_bytes(&sb_body, content)
 		strings.write_string(&sb_body, "}")
 		if i < len(request.messages)-1 {
 			strings.write_string(&sb_body, ",")
@@ -73,39 +82,45 @@ get_body :: proc(request: Ollama_Request) -> string {
 	}
 	strings.write_string(&sb_body, "]}")
 
-	return strings.to_string(sb_body)
+	return strings.to_string(sb_body), nil
 }
 
-build_ollama_request :: proc(request: Ollama_Request) -> string {
-
-	body := get_body(request)
-
-	// write
-	sb := strings.builder_make()
+ollama_build_http_header :: proc(body_len: int) -> (header: string, err: Error) {
+	sb := strings.builder_make() or_return
 	strings.write_string(&sb, "POST /api/chat HTTP/1.1\r\n")
-	strings.write_string(&sb, "Host: 127.0.0.1:11434\r\n")
+	strings.write_string(&sb, fmt.tprintf("Host: %s\r\n", ADDRESS))
 	strings.write_string(&sb, "Content-Type: application/json\r\n")
-	strings.write_string(&sb, fmt.tprintf("Content-Length: %d\r\n", len(body)))
+	strings.write_string(&sb, fmt.tprintf("Content-Length: %d\r\n", body_len))
 	strings.write_string(&sb, "Connection: close\r\n")
 	strings.write_string(&sb, "\r\n")
+	return strings.to_string(sb), nil
+}
+
+build_ollama_request :: proc(request: Harness_Conversation) -> (request_string: string, err: Error) {
+	body := ollama_build_http_body(request) or_return
+	header := ollama_build_http_header(len(body)) or_return
+
+	// write
+	sb := strings.builder_make() or_return
+	strings.write_string(&sb, header)
 	strings.write_string(&sb, body)
 
-	return strings.to_string(sb)
+	return strings.to_string(sb), nil
 }
 
 send_msg :: proc() -> Error {
-	socket := net.dial_tcp(IP_4) or_return
+	socket := net.dial_tcp(ADDRESS) or_return
 	defer net.close(socket)
 
-	request: Ollama_Request
+	request: Harness_Conversation
 	request.model = "qwen3:8b"
 	request.stream = false
 	request.think = true
-	append(&request.messages, Ollama_Message{.User, "hello world"})
-	request_text := build_ollama_request(request)
+	append(&request.messages, Harness_Message{.User, "hello world"})
+	request_string := build_ollama_request(request) or_return
 
 	// send 
-	amount := net.send_tcp(socket, transmute([]u8)request_text) or_return
+	_ = net.send_tcp(socket, transmute([]u8)request_string) or_return
 	
 	answer := strings.builder_make() or_return
 	tmp_buf: [4096]u8
