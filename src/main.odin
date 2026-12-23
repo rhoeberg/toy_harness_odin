@@ -1,5 +1,6 @@
 package main
 
+import "core:bufio"
 import "core:os"
 import "core:mem/virtual"
 import "core:encoding/json"
@@ -18,6 +19,7 @@ ADDRESS :: IP + ":" + PORT
 
 Harness_Error :: enum {
 	None,
+	Bad_Response,
 }
 
 Error :: union #shared_nil {
@@ -27,20 +29,11 @@ Error :: union #shared_nil {
 	Harness_Error,
 	runtime.Allocator_Error,
 	json.Marshal_Error,
-}
-
-Role :: enum {
-	User,
-	Assistent,
-}
-
-role_string := [Role]string {
-		.User = "user",
-		.Assistent = "assistant",
+	json.Unmarshal_Error,
 }
 
 Harness_Message :: struct {
-	role: Role,
+	role: string,
 	content: string,
 }
 
@@ -72,7 +65,7 @@ state: Harness_State
 ollama_build_http_body :: proc(conversation: ^Harness_Conversation) -> (body: string, err: Error) {
 	messages := make([]Ollama_Message, len(conversation.messages), context.temp_allocator) or_return
 	for msg, i in conversation.messages {
-		messages[i] = {role_string[msg.role], msg.content}
+		messages[i] = {msg.role, msg.content}
 	}
 
 	request := Ollama_Request {
@@ -109,7 +102,11 @@ ollama_build_request :: proc(request: ^Harness_Conversation) -> (request_string:
 	return strings.to_string(sb), nil
 }
 
-ollama_prompt :: proc(conversation: ^Harness_Conversation) -> Error {
+Ollama_Response :: struct {
+	message: Ollama_Message,
+}
+
+ollama_prompt :: proc(conversation: ^Harness_Conversation) -> (answer: Ollama_Message, err: Error) {
 	socket := net.dial_tcp(ADDRESS) or_return
 	defer net.close(socket)
 
@@ -118,18 +115,26 @@ ollama_prompt :: proc(conversation: ^Harness_Conversation) -> Error {
 	// send 
 	_ = net.send_tcp(socket, transmute([]u8)request_string) or_return
 	
-	answer := strings.builder_make(context.temp_allocator) or_return
+	answer_sb := strings.builder_make(context.temp_allocator) or_return
 	tmp_buf: [4096]u8
 	for {
 		bytes_read := net.recv_tcp(socket, tmp_buf[:]) or_return
 		if bytes_read == 0 do break
-		strings.write_bytes(&answer, tmp_buf[:bytes_read])
+		strings.write_bytes(&answer_sb, tmp_buf[:bytes_read])
 	}
 
-	// print response
-	fmt.println(strings.to_string(answer))
+	split := strings.index(strings.to_string(answer_sb), "\r\n\r\n")
+	if split == -1 do return {}, .Bad_Response
 
-	return nil
+	header := strings.to_string(answer_sb)[:split]
+	body := strings.to_string(answer_sb)[split+4:]
+
+	if !strings.has_prefix(header, "HTTP/1.0 200") do return {}, .Bad_Response
+
+	response: Ollama_Response
+	json.unmarshal_string(body, &response, allocator = context.temp_allocator) or_return
+
+	return response.message, nil
 }
 
 harness_start_conversation :: proc(model: string, think: bool) -> Harness_Conversation {
@@ -140,10 +145,11 @@ harness_start_conversation :: proc(model: string, think: bool) -> Harness_Conver
 	return conversation
 }
 
-harness_conversation_add :: proc(conversation: ^Harness_Conversation, role: Role, msg: string) -> Error {
+harness_conversation_add :: proc(conversation: ^Harness_Conversation, role: string, content: string) -> Error {
 	arena_allocator := virtual.arena_allocator(&conversation.arena)
-	content := strings.clone(msg, arena_allocator) or_return
-	append(&conversation.messages, Harness_Message{role, content}) or_return
+	content_copy := strings.clone(content, arena_allocator) or_return
+	role_copy := strings.clone(role, arena_allocator) or_return
+	append(&conversation.messages, Harness_Message{role_copy, content_copy}) or_return
 
 	return nil
 }
@@ -151,9 +157,28 @@ harness_conversation_add :: proc(conversation: ^Harness_Conversation, role: Role
 run :: proc() -> Error {
 	conversation := harness_start_conversation("qwen3:8b", true)
 
-	harness_conversation_add(&conversation, .User, "hello from my toy harness, who are you?") or_return
-	defer free_all(context.temp_allocator)
-	ollama_prompt(&conversation) or_return
+	scanner: bufio.Scanner
+	bufio.scanner_init(&scanner, os.to_stream(os.stdin))
+	defer bufio.scanner_destroy(&scanner)
+
+	for {
+		fmt.print("> ")
+		if !bufio.scanner_scan(&scanner) do break
+
+		line := strings.trim_space(bufio.scanner_text(&scanner))
+		if line == "" do continue
+		if line == "/quit" do break
+
+		fmt.println("you:", line)
+
+		harness_conversation_add(&conversation, "user", line) or_return
+
+		defer free_all(context.temp_allocator)
+		response_message := ollama_prompt(&conversation) or_return
+		harness_conversation_add(&conversation, response_message.role, response_message.content)
+		fmt.println("answer:", response_message.content)
+	}
+
 
 	return nil
 }
