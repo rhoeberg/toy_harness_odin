@@ -55,41 +55,39 @@ Harness_State :: struct {
 	stream: bool,
 }
 
+Ollama_Message :: struct {
+	role: string,
+	content: string,
+}
+
+Ollama_Request :: struct {
+	model: string `json:"model"`,
+	think: bool `json:"think"`,
+	stream: bool `json:"stream"`,
+	messages: []Ollama_Message `json:"messages"`,
+}
+
 state: Harness_State
 
-ollama_build_http_body :: proc(request: ^Harness_Conversation) -> (body: string, err: Error) {
-	// write body
-	sb_body := strings.builder_make() or_return
-	strings.write_string(&sb_body, "{\"model\":\"")
-	strings.write_string(&sb_body, request.model)
-	strings.write_string(&sb_body, "\"")
-	strings.write_string(&sb_body, ", \"stream\":")
-	strings.write_string(&sb_body, state.stream ? "true" : "false")
-	strings.write_string(&sb_body, ", \"think\":")
-	strings.write_string(&sb_body, request.think ? "true" : "false")
-
-
-	strings.write_string(&sb_body, ", \"messages\":[")
-	for msg, i in request.messages {
-		strings.write_string(&sb_body, "{")
-		strings.write_string(&sb_body, "\"role\":\"")
-		strings.write_string(&sb_body, role_string[msg.role])
-		strings.write_string(&sb_body, "\"")
-		strings.write_string(&sb_body, ",\"content\":")
-		content := json.marshal(msg.content) or_return
-		strings.write_bytes(&sb_body, content)
-		strings.write_string(&sb_body, "}")
-		if i < len(request.messages)-1 {
-			strings.write_string(&sb_body, ",")
-		}
+ollama_build_http_body :: proc(conversation: ^Harness_Conversation) -> (body: string, err: Error) {
+	messages := make([]Ollama_Message, len(conversation.messages), context.temp_allocator) or_return
+	for msg, i in conversation.messages {
+		messages[i] = {role_string[msg.role], msg.content}
 	}
-	strings.write_string(&sb_body, "]}")
 
-	return strings.to_string(sb_body), nil
+	request := Ollama_Request {
+		model = conversation.model,
+		think = conversation.think,
+		stream = state.stream,
+		messages = messages,
+	}
+
+	data := json.marshal(request, allocator = context.temp_allocator) or_return
+	return string(data), nil
 }
 
 ollama_build_http_header :: proc(body_len: int) -> (header: string, err: Error) {
-	sb := strings.builder_make() or_return
+	sb := strings.builder_make(context.temp_allocator) or_return
 	strings.write_string(&sb, "POST /api/chat HTTP/1.0\r\n")
 	strings.write_string(&sb, fmt.tprintf("Host: %s\r\n", ADDRESS))
 	strings.write_string(&sb, "Content-Type: application/json\r\n")
@@ -104,14 +102,14 @@ ollama_build_request :: proc(request: ^Harness_Conversation) -> (request_string:
 	header := ollama_build_http_header(len(body)) or_return
 
 	// write
-	sb := strings.builder_make() or_return
+	sb := strings.builder_make(context.temp_allocator) or_return
 	strings.write_string(&sb, header)
 	strings.write_string(&sb, body)
 
 	return strings.to_string(sb), nil
 }
 
-send_msg :: proc(conversation: ^Harness_Conversation) -> Error {
+ollama_prompt :: proc(conversation: ^Harness_Conversation) -> Error {
 	socket := net.dial_tcp(ADDRESS) or_return
 	defer net.close(socket)
 
@@ -120,7 +118,7 @@ send_msg :: proc(conversation: ^Harness_Conversation) -> Error {
 	// send 
 	_ = net.send_tcp(socket, transmute([]u8)request_string) or_return
 	
-	answer := strings.builder_make() or_return
+	answer := strings.builder_make(context.temp_allocator) or_return
 	tmp_buf: [4096]u8
 	for {
 		bytes_read := net.recv_tcp(socket, tmp_buf[:]) or_return
@@ -154,7 +152,8 @@ run :: proc() -> Error {
 	conversation := harness_start_conversation("qwen3:8b", true)
 
 	harness_conversation_add(&conversation, .User, "hello from my toy harness, who are you?") or_return
-	send_msg(&conversation) or_return
+	defer free_all(context.temp_allocator)
+	ollama_prompt(&conversation) or_return
 
 	return nil
 }
