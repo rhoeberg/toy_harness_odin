@@ -1,5 +1,7 @@
 package main
 
+import "core:os"
+import "core:mem/virtual"
 import "core:encoding/json"
 import "base:runtime"
 import "core:net"
@@ -9,7 +11,6 @@ import "core:fmt"
 Message :: struct {
 	data: [256]u8,
 }
-
 
 IP :: "127.0.0.1"
 PORT :: "11434"
@@ -45,23 +46,25 @@ Harness_Message :: struct {
 
 Harness_Conversation :: struct {
 	model: string,
-	stream: bool,
 	think: bool,
 	messages: [dynamic]Harness_Message,
+	arena: virtual.Arena,
 }
 
-// Harness_State :: struct {
-	// stream: bool,
-// }
+Harness_State :: struct {
+	stream: bool,
+}
 
-ollama_build_http_body :: proc(request: Harness_Conversation) -> (body: string, err: Error) {
+state: Harness_State
+
+ollama_build_http_body :: proc(request: ^Harness_Conversation) -> (body: string, err: Error) {
 	// write body
-	sb_body := strings.builder_make()
+	sb_body := strings.builder_make() or_return
 	strings.write_string(&sb_body, "{\"model\":\"")
 	strings.write_string(&sb_body, request.model)
 	strings.write_string(&sb_body, "\"")
 	strings.write_string(&sb_body, ", \"stream\":")
-	strings.write_string(&sb_body, request.stream ? "true" : "false")
+	strings.write_string(&sb_body, state.stream ? "true" : "false")
 	strings.write_string(&sb_body, ", \"think\":")
 	strings.write_string(&sb_body, request.think ? "true" : "false")
 
@@ -87,7 +90,7 @@ ollama_build_http_body :: proc(request: Harness_Conversation) -> (body: string, 
 
 ollama_build_http_header :: proc(body_len: int) -> (header: string, err: Error) {
 	sb := strings.builder_make() or_return
-	strings.write_string(&sb, "POST /api/chat HTTP/1.1\r\n")
+	strings.write_string(&sb, "POST /api/chat HTTP/1.0\r\n")
 	strings.write_string(&sb, fmt.tprintf("Host: %s\r\n", ADDRESS))
 	strings.write_string(&sb, "Content-Type: application/json\r\n")
 	strings.write_string(&sb, fmt.tprintf("Content-Length: %d\r\n", body_len))
@@ -96,7 +99,7 @@ ollama_build_http_header :: proc(body_len: int) -> (header: string, err: Error) 
 	return strings.to_string(sb), nil
 }
 
-build_ollama_request :: proc(request: Harness_Conversation) -> (request_string: string, err: Error) {
+ollama_build_request :: proc(request: ^Harness_Conversation) -> (request_string: string, err: Error) {
 	body := ollama_build_http_body(request) or_return
 	header := ollama_build_http_header(len(body)) or_return
 
@@ -108,16 +111,11 @@ build_ollama_request :: proc(request: Harness_Conversation) -> (request_string: 
 	return strings.to_string(sb), nil
 }
 
-send_msg :: proc() -> Error {
+send_msg :: proc(conversation: ^Harness_Conversation) -> Error {
 	socket := net.dial_tcp(ADDRESS) or_return
 	defer net.close(socket)
 
-	request: Harness_Conversation
-	request.model = "qwen3:8b"
-	request.stream = false
-	request.think = true
-	append(&request.messages, Harness_Message{.User, "hello world"})
-	request_string := build_ollama_request(request) or_return
+	request_string := ollama_build_request(conversation) or_return
 
 	// send 
 	_ = net.send_tcp(socket, transmute([]u8)request_string) or_return
@@ -136,12 +134,41 @@ send_msg :: proc() -> Error {
 	return nil
 }
 
+harness_start_conversation :: proc(model: string, think: bool) -> Harness_Conversation {
+	conversation: Harness_Conversation
+	conversation.messages = make([dynamic]Harness_Message)
+	conversation.model = model
+	conversation.think = think
+	return conversation
+}
+
+harness_conversation_add :: proc(conversation: ^Harness_Conversation, role: Role, msg: string) -> Error {
+	arena_allocator := virtual.arena_allocator(&conversation.arena)
+	content := strings.clone(msg, arena_allocator) or_return
+	append(&conversation.messages, Harness_Message{role, content}) or_return
+
+	return nil
+}
+
+run :: proc() -> Error {
+	conversation := harness_start_conversation("qwen3:8b", true)
+
+	harness_conversation_add(&conversation, .User, "hello from my toy harness, who are you?") or_return
+	send_msg(&conversation) or_return
+
+	return nil
+}
+
 main :: proc() {
 	fmt.println("Hello, world!")
 
-	err := send_msg()
+	// state = new(Harness_State)
+	state.stream = false
+
+	err := run()
 	if err != nil {
-		fmt.eprintln("send chat:", err)
+		fmt.eprintln("run:", err)
+		os.exit(1)
 	}
 
 }
